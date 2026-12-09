@@ -471,6 +471,20 @@
       db.timesheet_details.push(nr);
       return nr;
     }
+    if (action === 'deleteTimesheetRow') {
+      const idx = db.timesheet_details.findIndex((d) => d.detail_id === p.detail_id);
+      if (idx >= 0) {
+        const row = db.timesheet_details[idx];
+        const sameDay = db.timesheet_details.filter((d) => d.week_id === row.week_id && d.work_date === row.work_date);
+        if (sameDay.length <= 1) throw new Error('At least one row must remain for each day.');
+        db.timesheet_details.splice(idx, 1);
+        const wk = db.timesheet_weeks.find((w) => w.week_id === row.week_id);
+        if (wk) {
+          wk.total_hours = String(db.timesheet_details.filter((d) => d.week_id === wk.week_id).reduce((s, x) => s + (parseFloat(x.hours) || 0), 0));
+        }
+      }
+      return { ok: true };
+    }
     if (action === 'submitTimesheetWeek') {
       const idx = db.timesheet_weeks.findIndex((w) => w.week_id === p.week_id);
       if (idx >= 0) {
@@ -942,8 +956,10 @@
     html += '</div>';
 
     if (myDraft) {
+      const dayCounts = {};
+      details.forEach((r) => { dayCounts[r.work_date] = (dayCounts[r.work_date] || 0) + 1; });
       html += '<div class="card-body"><div class="muted" style="margin-bottom:10px;">Week: <strong>' + formatIndianDate(myDraft.week_start) + '</strong> to <strong>' + formatIndianDate(myDraft.week_end) + '</strong> &bull; Max 10 hours/day &bull; Click "+ Split Day" to log multiple clients on the same day.</div>' +
-        '<div class="table-wrap"><table><thead><tr><th>Day &amp; Date</th><th>Client</th><th>Work / Compliance</th><th>Hours (&le;10)</th><th>Save</th></tr></thead><tbody>' +
+        '<div class="table-wrap"><table><thead><tr><th>Day &amp; Date</th><th>Client</th><th>Work / Compliance</th><th>Hours (&le;10)</th><th>Actions</th></tr></thead><tbody>' +
         details.map((row) =>
           '<tr data-ts-row="' + esc(row.detail_id) + '">' +
             '<td><strong>' + esc(row.day_name) + '</strong><div class="muted">' + formatIndianDate(row.work_date) + '</div>' +
@@ -954,7 +970,9 @@
             '</select></td>' +
             '<td><input class="ts-desc" type="text" value="' + esc(row.task_description || row.compliance_name || '') + '" placeholder="e.g. GSTR-1 reconciliation" style="width:210px;padding:6px;border-radius:6px;border:1px solid #cbd5e1;" /></td>' +
             '<td><input class="ts-hrs" type="number" min="0" max="10" step="0.5" value="' + esc(row.hours || '0') + '" style="width:72px;padding:6px;border-radius:6px;border:1px solid #cbd5e1;" /></td>' +
-            '<td><button class="btn btn-outline btn-sm" data-act="save-ts-row" data-id="' + esc(row.detail_id) + '">Save</button></td>' +
+            '<td class="action-row"><button class="btn btn-outline btn-sm" data-act="save-ts-row" data-id="' + esc(row.detail_id) + '">Save</button>' +
+              (dayCounts[row.work_date] > 1 ? '<button class="btn btn-danger btn-sm" data-act="del-ts-row" data-id="' + esc(row.detail_id) + '">Delete</button>' : '') +
+            '</td>' +
           '</tr>'
         ).join('') +
         '</tbody></table></div></div>';
@@ -1528,6 +1546,10 @@
           else if (act === 'add-ts-row') {
             await apiCall('addTimesheetRow', { week_id: btn.dataset.week, work_date: btn.dataset.date, day_name: btn.dataset.day });
             await refreshData();
+          }
+          else if (act === 'del-ts-row') {
+            await apiCall('deleteTimesheetRow', { detail_id: id });
+            showToast('Timesheet row deleted.'); await refreshData();
           }
           else if (act === 'toggle-todo') { await apiCall('toggleTodoDone', { todo_id: id }); await refreshData(); }
           else if (act === 'view-client') { STATE.selectedClientId = id; renderView(); }
