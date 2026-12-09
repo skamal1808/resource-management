@@ -504,8 +504,16 @@
       return { ok: true };
     }
     if (action === 'createClient') {
-      db.clients.push({ client_id: 'CLN-' + Date.now(), client_name: p.client_name, pan: p.pan || '', gstin: p.gstin || '', entity_type: p.entity_type || 'Private Limited', location: p.location || '', primary_partner: u.full_name, contact_name: p.contact_name || '', contact_email: p.contact_email || '', kyc_folder_url: 'https://drive.google.com', status: 'Active' });
-      return { ok: true };
+      if (Number(u.role_level) < MANAGER_MIN_LEVEL) throw new Error('PERMISSION_DENIED: Only Manager and above can perform this action.');
+      const cl = { client_id: 'CLN-' + Date.now(), client_name: p.client_name, pan: p.pan || '', gstin: p.gstin || '', entity_type: p.entity_type || 'Private Limited', location: p.location || '', primary_partner: u.full_name, contact_name: p.contact_name || '', contact_email: p.contact_email || '', kyc_folder_url: 'https://drive.google.com', status: 'Active' };
+      db.clients.push(cl);
+      return Object.assign({}, cl);
+    }
+    if (action === 'createComplianceTemplate') {
+      if (Number(u.role_level) < MANAGER_MIN_LEVEL) throw new Error('PERMISSION_DENIED: Only Manager and above can perform this action.');
+      const cm = { compliance_id: 'CMP-' + Date.now(), compliance_name: p.compliance_name, category: p.category || 'GST', frequency: p.frequency || 'Monthly', default_due_day: String(p.default_due_day || '15'), statutory_due_rule: p.statutory_due_rule || '', description: p.description || '', active: 'Yes' };
+      db.compliances.push(cm);
+      return Object.assign({}, cm);
     }
     if (action === 'createEmployee') {
       const roleObj = ROLE_HIERARCHY.find((r) => r.role === p.role) || { level: 1 };
@@ -1050,7 +1058,9 @@
 
   function renderLibrary() {
     const d = STATE.data;
-    return '<div class="card"><div class="card-header"><h3>Statutory Compliance Library</h3></div>' +
+    return '<div class="card"><div class="card-header"><h3>Statutory Compliance Library</h3>' +
+      (isManager() ? '<button class="btn btn-primary btn-sm" id="btn-add-compliance">+ Add Compliance</button>' : '') +
+      '</div>' +
       '<div class="table-wrap"><table><thead><tr><th>Compliance Name</th><th>Category</th><th>Frequency</th><th>Default Due Rule</th></tr></thead><tbody>' +
       d.compliances.map((c) =>
         '<tr><td><strong>' + esc(c.compliance_name) + '</strong></td><td>' + esc(c.category) + '</td><td>' + esc(c.frequency) + '</td><td>' + esc(c.statutory_due_rule || ('Day ' + c.default_due_day)) + '</td></tr>'
@@ -1225,20 +1235,184 @@
      MODALS (ASSIGN TASK WITH AUTO RESOURCE SUGGESTION, UPLOAD FILING, ETC.)
      ======================================================================== */
 
+  /* ---------- Quick-add Client / Compliance (Manager and above only) ---------- */
+
+  const QUICK_ADD_VALUE = '__quick_add__';
+  const ENTITY_TYPES = ['Private Limited', 'LLP', 'Public Limited', 'Partnership', 'Proprietorship'];
+  const COMPLIANCE_CATEGORIES = ['GST', 'Income Tax', 'TDS / TCS', 'MCA / ROC', 'Labour Law', 'Audit', 'Other'];
+  const COMPLIANCE_FREQUENCIES = ['Monthly', 'Quarterly', 'Half-Yearly', 'Yearly', 'One-time', 'Weekly', 'Daily'];
+
+  function optionList(values, selected) {
+    return values.map((v) => '<option' + (v === selected ? ' selected' : '') + '>' + esc(v) + '</option>').join('');
+  }
+
+  function clientOptionsHtml(selectedId) {
+    const clients = STATE.data.clients;
+    return '<option value="">' + (clients.length ? '-- Select client --' : '-- No clients yet --') + '</option>' +
+      clients.map((c) => '<option value="' + esc(c.client_id) + '"' + (c.client_id === selectedId ? ' selected' : '') + '>' + esc(c.client_name) + '</option>').join('') +
+      (isManager() ? '<option value="' + QUICK_ADD_VALUE + '">+ Add new client…</option>' : '');
+  }
+
+  function complianceOptionsHtml(selectedName) {
+    const list = STATE.data.compliances.filter((c) => c.active !== 'No');
+    return '<option value="">' + (list.length ? '-- Select compliance --' : '-- No compliances yet --') + '</option>' +
+      list.map((c) => '<option value="' + esc(c.compliance_name) + '"' + (c.compliance_name === selectedName ? ' selected' : '') + '>' + esc(c.compliance_name) + ' (' + esc(c.frequency) + ')</option>').join('') +
+      (isManager() ? '<option value="' + QUICK_ADD_VALUE + '">+ Add new compliance…</option>' : '');
+  }
+
+  // Fields carry data-k (not name) so they never mix into the surrounding form's data.
+  function clientFieldsHtml() {
+    return '' +
+      '<div class="field"><label>Client Legal Name</label><input data-k="client_name" placeholder="e.g. Karmy Infrastructures Private Limited" /></div>' +
+      '<div class="quick-add-grid">' +
+        '<div class="field"><label>PAN</label><input data-k="pan" maxlength="10" placeholder="ABCDE1234F" /></div>' +
+        '<div class="field"><label>GSTIN</label><input data-k="gstin" maxlength="15" /></div>' +
+      '</div>' +
+      '<div class="quick-add-grid">' +
+        '<div class="field"><label>Entity Type</label><select data-k="entity_type">' + optionList(ENTITY_TYPES, 'Private Limited') + '</select></div>' +
+        '<div class="field"><label>City / Location</label><input data-k="location" placeholder="e.g. Lucknow" /></div>' +
+      '</div>';
+  }
+
+  function complianceFieldsHtml() {
+    return '' +
+      '<div class="field"><label>Compliance Name</label><input data-k="compliance_name" placeholder="e.g. GSTR-9 Annual Return" /></div>' +
+      '<div class="quick-add-grid">' +
+        '<div class="field"><label>Category</label><select data-k="category">' + optionList(COMPLIANCE_CATEGORIES, 'GST') + '</select></div>' +
+        '<div class="field"><label>Frequency</label><select data-k="frequency">' + optionList(COMPLIANCE_FREQUENCIES, 'Monthly') + '</select></div>' +
+      '</div>' +
+      '<div class="quick-add-grid">' +
+        '<div class="field"><label>Default Due Day (1–31)</label><input data-k="default_due_day" type="number" min="1" max="31" placeholder="e.g. 20" /></div>' +
+        '<div class="field"><label>Due Rule <span class="muted">(optional)</span></label><input data-k="statutory_due_rule" placeholder="e.g. 20th of following month" /></div>' +
+      '</div>';
+  }
+
+  function quickAddPanelHtml(id, title, fieldsHtml, note, saveLabel) {
+    return '<div class="quick-add hidden" id="' + id + '">' +
+      '<div class="quick-add-title">' + esc(title) + '</div>' +
+      fieldsHtml +
+      (note ? '<div class="muted">' + esc(note) + '</div>' : '') +
+      '<div class="quick-add-actions">' +
+        '<button type="button" class="btn btn-outline btn-sm" data-qa-cancel>Cancel</button>' +
+        '<button type="button" class="btn btn-primary btn-sm" data-qa-save>' + esc(saveLabel) + '</button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function readQuickFields(container) {
+    const vals = {};
+    container.querySelectorAll('[data-k]').forEach((el) => { vals[el.dataset.k] = String(el.value || '').trim(); });
+    return vals;
+  }
+
+  async function quickCreateClient(vals) {
+    const d = STATE.data;
+    if (!vals.client_name) throw new Error('Client name is required.');
+    vals.pan = vals.pan.toUpperCase();
+    vals.gstin = vals.gstin.toUpperCase();
+    if (vals.pan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(vals.pan)) throw new Error('PAN should look like ABCDE1234F.');
+    if (vals.gstin && !/^[0-9A-Z]{15}$/.test(vals.gstin)) throw new Error('GSTIN should be 15 letters/digits.');
+    const existing = d.clients.find((c) => String(c.client_name).trim().toLowerCase() === vals.client_name.toLowerCase());
+    if (existing) { showToast('This client already exists, so it has been selected.'); return existing; }
+    const cl = await apiCall('createClient', vals);
+    if (!d.clients.some((c) => c.client_id === cl.client_id)) d.clients.push(cl);
+    showToast('Client added (Drive KYC folder created).');
+    return cl;
+  }
+
+  async function quickCreateCompliance(vals) {
+    const d = STATE.data;
+    if (!vals.compliance_name) throw new Error('Compliance name is required.');
+    if (vals.default_due_day) {
+      const day = Number(vals.default_due_day);
+      if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error('Default due day must be a whole number from 1 to 31.');
+    }
+    const existing = d.compliances.find((c) => String(c.compliance_name).trim().toLowerCase() === vals.compliance_name.toLowerCase());
+    if (existing) { showToast('This compliance already exists, so it has been selected.'); return existing; }
+    const cm = await apiCall('createComplianceTemplate', vals);
+    if (!d.compliances.some((x) => x.compliance_id === cm.compliance_id)) d.compliances.push(cm);
+    showToast('Compliance added to the library.');
+    return cm;
+  }
+
+  // Turns the "+ Add new…" option of a select into an inline form below it.
+  function wireQuickAdd(select, panel, createFn, rebuildOptions) {
+    let lastValue = select.value;
+    const saveBtn = panel.querySelector('[data-qa-save]');
+    const saveLabel = saveBtn.textContent;
+    const close = () => panel.classList.add('hidden');
+
+    select.addEventListener('change', () => {
+      if (select.value === QUICK_ADD_VALUE) {
+        select.value = lastValue;
+        panel.classList.remove('hidden');
+        const first = panel.querySelector('input');
+        if (first) first.focus();
+      } else {
+        lastValue = select.value;
+      }
+    });
+    panel.querySelector('[data-qa-cancel]').addEventListener('click', close);
+    panel.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && ev.target.tagName === 'INPUT') { ev.preventDefault(); saveBtn.click(); }
+    });
+    saveBtn.addEventListener('click', async () => {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving…';
+      try {
+        const newValue = await createFn(readQuickFields(panel));
+        select.innerHTML = rebuildOptions(newValue);
+        select.value = newValue;
+        lastValue = newValue;
+        panel.querySelectorAll('input').forEach((el) => { el.value = ''; });
+        close();
+      } catch (err) {
+        showToast('Error: ' + err.message);
+      } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = saveLabel;
+      }
+    });
+  }
+
+  function openAddComplianceModal() {
+    openModal('Add Compliance to Library', '' +
+      '<div class="form-stack" id="compliance-standalone">' +
+        complianceFieldsHtml() +
+        '<button type="button" class="btn btn-primary" id="compliance-standalone-save">Add Compliance</button>' +
+      '</div>'
+    );
+    const box = document.getElementById('compliance-standalone');
+    const btn = document.getElementById('compliance-standalone-save');
+    const save = async () => {
+      btn.disabled = true;
+      try { await quickCreateCompliance(readQuickFields(box)); closeModal(); renderView(); }
+      catch (err) { showToast('Error: ' + err.message); }
+      finally { btn.disabled = false; }
+    };
+    btn.addEventListener('click', save);
+    box.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && ev.target.tagName === 'INPUT') { ev.preventDefault(); save(); } });
+  }
+
   function openAssignTaskModal() {
     const d = STATE.data;
     const myLevel = Number(d.user.role_level);
     const rankedResources = (d.resource_availability || []).filter((r) => Number(r.role_level) < myLevel);
     const reviewers = d.employees.filter((e) => e.status === 'Active' && e.role !== 'Executive');
+    const canQuickAdd = isManager();
 
     openModal('Assign Compliance Task (Auto Resource Suggestion)', '' +
       '<form id="assign-task-form" class="form-stack">' +
         '<div class="field"><label>Client</label><select name="client_id" required>' +
-          d.clients.map((c) => '<option value="' + esc(c.client_id) + '">' + esc(c.client_name) + '</option>').join('') +
-        '</select></div>' +
+          clientOptionsHtml('') +
+        '</select>' +
+        (canQuickAdd ? quickAddPanelHtml('qa-client', 'New client', clientFieldsHtml(), 'A Drive KYC folder is created automatically.', 'Save client') : '') +
+        '</div>' +
         '<div class="field"><label>Compliance Task</label><select name="compliance_name" required>' +
-          d.compliances.map((c) => '<option value="' + esc(c.compliance_name) + '">' + esc(c.compliance_name) + ' (' + esc(c.frequency) + ')</option>').join('') +
-        '</select></div>' +
+          complianceOptionsHtml('') +
+        '</select>' +
+        (canQuickAdd ? quickAddPanelHtml('qa-compliance', 'New compliance', complianceFieldsHtml(), 'It is also added to the Compliance Library for future tasks.', 'Save compliance') : '') +
+        '</div>' +
         '<div class="field"><label>Assigned To (Auto-ranked Free &rarr; Available Soon &rarr; Earliest Free)</label><select name="assigned_to_id" required>' +
           rankedResources.map((r, idx) =>
             '<option value="' + esc(r.employee_id) + '" ' + (idx === 0 ? 'selected' : '') + '>' +
@@ -1255,11 +1429,24 @@
       '</form>'
     );
 
-    document.getElementById('assign-task-form').addEventListener('submit', async (ev) => {
+    const assignForm = document.getElementById('assign-task-form');
+    if (canQuickAdd) {
+      wireQuickAdd(assignForm.client_id, document.getElementById('qa-client'),
+        async (vals) => (await quickCreateClient(vals)).client_id, clientOptionsHtml);
+      wireQuickAdd(assignForm.compliance_name, document.getElementById('qa-compliance'),
+        async (vals) => (await quickCreateCompliance(vals)).compliance_name, complianceOptionsHtml);
+    }
+
+    assignForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      const fd = new FormData(ev.target);
+      const payload = Object.fromEntries(new FormData(ev.target).entries());
+      const cm = d.compliances.find((c) => c.compliance_name === payload.compliance_name);
+      if (cm) {
+        payload.compliance_id = cm.compliance_id || '';
+        payload.frequency = cm.frequency || '';
+      }
       try {
-        await apiCall('createTask', Object.fromEntries(fd.entries()));
+        await apiCall('createTask', payload);
         closeModal();
         showToast('Task assigned and email notification sent.');
         await refreshData();
@@ -1329,6 +1516,7 @@
     const on = (id, fn) => { const el = document.getElementById(id); if (el) el.addEventListener('click', fn); };
 
     on('btn-assign-inline', openAssignTaskModal);
+    on('btn-add-compliance', openAddComplianceModal);
     on('btn-back-clients', () => { STATE.selectedClientId = null; renderView(); });
 
     on('btn-mark-present', async () => {

@@ -238,6 +238,16 @@ tr:hover td { background: rgba(241, 245, 249, 0.55); }
 .modal-header h3 { margin: 0; font-size: 16px; }
 .modal-body { padding: 18px; }
 
+/* Quick-add (new client / compliance inside the Assign Task form) */
+.quick-add {
+  margin-top: 6px; padding: 12px; border: 1px dashed var(--primary); border-radius: 10px;
+  background: #f8fbff; display: flex; flex-direction: column; gap: 10px;
+}
+.quick-add-title { font-weight: 700; font-size: 13px; color: var(--navy); }
+.quick-add-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.quick-add-actions { display: flex; justify-content: flex-end; gap: 8px; }
+@media (max-width: 520px) { .quick-add-grid { grid-template-columns: 1fr; } }
+
 .toast {
   position: fixed; bottom: 20px; right: 20px; z-index: 100;
   background: var(--navy); color: #fff; padding: 12px 16px;
