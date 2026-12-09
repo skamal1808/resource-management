@@ -520,6 +520,16 @@
       db.employees.push({ employee_id: 'EMP-' + Date.now(), full_name: p.full_name, email: p.email, role: p.role, role_level: roleObj.level, location: p.location || 'New Delhi', reporting_to: p.reporting_to || '', status: 'Active', availability_status: p.role === 'Partner' ? 'Always Available' : 'Available', leave_reason: '' });
       return { ok: true };
     }
+    if (action === 'updateEmployeeRole') {
+      const emp = db.employees.find((e) => e.employee_id === p.employee_id);
+      const roleObj = ROLE_HIERARCHY.find((r) => r.role === p.role);
+      if (!emp || !roleObj) throw new Error('Choose a valid hierarchy role.');
+      if (roleObj.level > Number(u.role_level)) throw new Error('You cannot give a role higher than your own (' + u.role + ').');
+      Object.assign(emp, { role: roleObj.role, role_level: roleObj.level, reporting_to: p.reporting_to || '', location: p.location || emp.location,
+        availability_status: roleObj.role === 'Partner' ? 'Always Available' : (emp.availability_status === 'Always Available' ? 'Available' : emp.availability_status) });
+      if (emp.employee_id === u.employee_id) Object.assign(u, { role: emp.role, role_level: emp.role_level, location: emp.location });
+      return Object.assign({}, emp);
+    }
     if (action === 'toggleEmployeeStatus') {
       const emp = db.employees.find((e) => e.employee_id === p.employee_id);
       if (emp) emp.status = emp.status === 'Active' ? 'Inactive' : 'Active';
@@ -806,7 +816,8 @@
   function renderResources() {
     const list = STATE.data.resource_availability || [];
     const u = STATE.data.user;
-    const bookings = STATE.data.bookings || [];
+    const today = todayISO();
+    const bookings = (STATE.data.bookings || []).filter((b) => b.status === 'Active' && (!b.end_date || b.end_date >= today));
     const plannedLeaves = bookings.filter((b) => String(b.client_name || '').indexOf('PLANNED_LEAVE:') === 0);
     const clientBookings = bookings.filter((b) => String(b.client_name || '').indexOf('PLANNED_LEAVE:') !== 0);
 
@@ -907,7 +918,7 @@
     const u = d.user;
     const myToday = d.attendance_today.find((a) => a.employee_id === u.employee_id);
     const todayRows = d.attendance_today || [];
-    const myLeaves = (d.bookings || []).filter((b) => b.employee_id === u.employee_id && String(b.client_name || '').indexOf('PLANNED_LEAVE:') === 0);
+    const myLeaves = (d.bookings || []).filter((b) => b.employee_id === u.employee_id && b.status === 'Active' && (!b.end_date || b.end_date >= todayISO()) && String(b.client_name || '').indexOf('PLANNED_LEAVE:') === 0);
     return '' +
       '<div class="card"><div class="card-header"><h3>Daily Check-In (GPS Verified)</h3><span class="muted">Late mark applies after 10:30 AM IST</span></div>' +
       '<div class="card-body">' +
@@ -1223,7 +1234,7 @@
           '<td>' + esc(e.location) + '</td>' +
           '<td>' + statusPill(e.status) + '</td>' +
           '<td class="action-row">' +
-            (canEditHierarchy() ? '<button class="btn btn-outline btn-sm" data-act="edit-role" data-id="' + esc(e.employee_id) + '">Edit Role</button>' : '') +
+            (canEditHierarchy() && (e.employee_id === d.user.employee_id || Number(e.role_level) <= Number(d.user.role_level)) ? '<button class="btn btn-outline btn-sm" data-act="edit-role" data-id="' + esc(e.employee_id) + '">Edit Role</button>' : '') +
             (e.employee_id !== d.user.employee_id ? '<button class="btn btn-outline btn-sm" data-act="toggle-emp" data-id="' + esc(e.employee_id) + '">' + (e.status === 'Active' ? 'Deactivate' : 'Reactivate') + '</button>' : '<span class="muted">You</span>') +
           '</td>' +
         '</tr>'
@@ -1773,7 +1784,7 @@
               '<form id="edit-role-form" class="form-stack">' +
                 '<input type="hidden" name="employee_id" value="' + esc(emp.employee_id) + '" />' +
                 '<div class="field"><label>Hierarchy Role</label><select name="role">' +
-                  ROLE_HIERARCHY.map((r) => '<option value="' + esc(r.role) + '" ' + (r.role === emp.role ? 'selected' : '') + '>' + esc(r.role) + ' (Level ' + r.level + ')</option>').join('') +
+                  ROLE_HIERARCHY.filter((r) => r.level <= Number(STATE.data.user.role_level)).map((r) => '<option value="' + esc(r.role) + '" ' + (r.role === emp.role ? 'selected' : '') + '>' + esc(r.role) + ' (Level ' + r.level + ')</option>').join('') +
                 '</select></div>' +
                 '<div class="field"><label>Reporting To</label><input name="reporting_to" value="' + esc(emp.reporting_to || '') + '" placeholder="Optional reporting manager" /></div>' +
                 '<div class="field"><label>Office Location</label><input name="location" value="' + esc(emp.location || '') + '" /></div>' +
@@ -1782,6 +1793,10 @@
             );
             document.getElementById('edit-role-form').addEventListener('submit', async (ev) => {
               ev.preventDefault();
+              const newRole = ev.target.role.value;
+              const newLevel = (ROLE_HIERARCHY.find((r) => r.role === newRole) || {}).level || 0;
+              if (emp.employee_id === STATE.data.user.employee_id && newLevel < Number(emp.role_level) &&
+                  !window.confirm('You are lowering your own role to ' + newRole + '. You will only be able to give roles up to ' + newRole + ' afterwards. Continue?')) return;
               try {
                 await apiCall('updateEmployeeRole', Object.fromEntries(new FormData(ev.target).entries()));
                 closeModal(); showToast('Role & hierarchy updated.'); await refreshData();

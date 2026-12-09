@@ -62,18 +62,28 @@ function dispatchAction(action, user, payload) {
     case 'reviewTask': return apiReviewTask(user, payload);
     case 'uploadFilingAndClose': return apiUploadFilingAndClose(user, payload);
     case 'endAssignmentEarly': return apiEndAssignmentEarly(user, payload);
+    case 'reassignTask': return apiReassignTask(user, payload);
+    case 'markWaitingOnClient': return apiMarkWaitingOnClient(user, payload);
 
     // Resource Availability, Attendance & Bookings
     case 'markAttendance': return apiMarkAttendance(user, payload);
     case 'updateAvailabilityStatus': return apiUpdateAvailabilityStatus(user, payload);
     case 'createResourceBooking': return apiCreateResourceBooking(user, payload);
     case 'completeResourceBooking': return apiCompleteResourceBooking(user, payload);
+    case 'markEmployeeAbsent': return apiMarkEmployeeAbsent(user, payload);
+    case 'schedulePlannedLeave': return apiSchedulePlannedLeave(user, payload);
+    case 'cancelPlannedLeave': return apiCancelPlannedLeave(user, payload);
+
+    // Firm Holiday Calendar
+    case 'createHoliday': return apiCreateHoliday(user, payload);
+    case 'deleteHoliday': return apiDeleteHoliday(user, payload);
 
     // Weekly Timesheets
     case 'ensureCurrentTimesheet': return apiEnsureCurrentTimesheet(user);
     case 'saveTimesheetDetail': return apiSaveTimesheetDetail(user, payload);
     case 'addTimesheetRow': return apiAddTimesheetRow(user, payload);
     case 'submitTimesheetWeek': return apiSubmitTimesheetWeek(user, payload);
+    case 'deleteTimesheetRow': return apiDeleteTimesheetRow(user, payload);
 
     // Personal To-Do
     case 'createTodo': return apiCreateTodo(user, payload);
@@ -90,6 +100,7 @@ function dispatchAction(action, user, payload) {
     case 'createEmployee': return apiCreateEmployee(user, payload);
     case 'toggleEmployeeStatus': return apiToggleEmployeeStatus(user, payload);
     case 'resetEmployeePin': return apiResetEmployeePin(user, payload);
+    case 'updateEmployeeRole': return apiUpdateEmployeeRole(user, payload);
 
     // Admin Backup
     case 'triggerManualBackup':
@@ -105,8 +116,9 @@ function dispatchAction(action, user, payload) {
    BOOTSTRAP & COMPUTED RESOURCE AVAILABILITY ENGINE
    ========================================================================== */
 
-function computeResourceAvailability(employees, tasks, bookings, attendanceToday, attendanceAffects) {
+function computeResourceAvailability(employees, tasks, bookings, attendanceToday, attendanceAffects, holidays) {
   var today = formatISODate();
+  holidays = holidays || [];
   var belowManagers = employees.filter(function (e) {
     return e.status === 'Active' && Number(e.role_level) < MANAGER_MIN_LEVEL;
   });
@@ -117,13 +129,17 @@ function computeResourceAvailability(employees, tasks, bookings, attendanceToday
     });
     var activeBooking = bookings.find(function (b) {
       return b.employee_id === emp.employee_id &&
+        !isPlannedLeaveBooking(b) &&
         b.status === 'Active' &&
         b.start_date <= today &&
         b.end_date >= today;
     });
-    var checkedIn = attendanceToday.find(function (a) {
+    var attendanceRec = attendanceToday.find(function (a) {
       return a.employee_id === emp.employee_id;
     });
+    var markedAbsent = !!attendanceRec && attendanceRec.status === 'Absent';
+    var checkedIn = attendanceRec && !markedAbsent ? attendanceRec : null;
+    var nonWorkingDay = isNonWorkingDayFor(emp, today, holidays);
 
     // Layered availability priority:
     // 1. On Leave / Exam Leave override
@@ -138,7 +154,7 @@ function computeResourceAvailability(employees, tasks, bookings, attendanceToday
       computedStatus = emp.availability_status;
       statusColor = 'gray';
       rankWeight = 5;
-    } else if (attendanceAffects && !checkedIn) {
+    } else if (markedAbsent || (attendanceAffects && !checkedIn && !nonWorkingDay)) {
       computedStatus = 'Absent';
       statusColor = 'slate';
       rankWeight = 4;
@@ -190,8 +206,8 @@ function computeResourceAvailability(employees, tasks, bookings, attendanceToday
       location: emp.location,
       manual_status: emp.availability_status || 'Available',
       leave_reason: emp.leave_reason || '',
-      attendance_today: checkedIn ? checkedIn.status : 'Not Marked',
-      check_in_time: checkedIn ? checkedIn.check_in_time : '',
+      attendance_today: attendanceRec ? attendanceRec.status : 'Not Marked',
+      check_in_time: attendanceRec ? attendanceRec.check_in_time : '',
       active_task_count: activeTasks.length,
       computed_status: computedStatus,
       status_color: statusColor,
@@ -219,6 +235,7 @@ function apiGetBootstrap(user) {
   var today = formatISODate();
 
   var allEmployees = readSheetObjects(SHEETS.EMPLOYEES).map(sanitizeEmployee);
+  var holidays = readHolidays();
   var allTasks = readSheetObjects(SHEETS.TASKS);
   var archivedTasks = readSheetObjects(SHEETS.TASKS_ARCHIVE);
   var auditLogs = readSheetObjects(SHEETS.TASK_AUDIT);
@@ -236,6 +253,17 @@ function apiGetBootstrap(user) {
 
   var attendanceToday = attendanceAll.filter(function (a) { return a.date === today; });
   var attendanceAffects = getSetting('attendance_affects_availability', 'true') === 'true';
+
+  // Planned leave covering today shows as On Leave / Exam Leave everywhere (auto-clears after end date)
+  allEmployees = allEmployees.map(function (emp) {
+    var leave = findActivePlannedLeave(bookings, emp.employee_id, today);
+    if (!leave || emp.role === 'Partner') return emp;
+    if (emp.availability_status === 'On Leave' || emp.availability_status === 'Exam Leave') return emp;
+    return Object.assign({}, emp, {
+      availability_status: plannedLeaveType(leave),
+      leave_reason: (leave.reason || '') + ' (till ' + formatIndianDate(leave.end_date) + ')'
+    });
+  });
 
   // Enforce Executive Screen Lock at API layer too
   var visibleTasks = isManager
@@ -263,7 +291,7 @@ function apiGetBootstrap(user) {
     : tsDetails.filter(function (d) { return d.employee_id === user.employee_id; });
 
   var resourceAvailability = isManager
-    ? computeResourceAvailability(allEmployees, allTasks, bookings, attendanceToday, attendanceAffects)
+    ? computeResourceAvailability(allEmployees, allTasks, bookings, attendanceToday, attendanceAffects, holidays)
     : [];
 
   return {
@@ -288,7 +316,10 @@ function apiGetBootstrap(user) {
     attendance_history: isManager ? attendanceAll.slice(-150) : attendanceAll.filter(function (a) {
       return a.employee_id === user.employee_id;
     }).slice(-30),
-    bookings: isManager ? bookings : [],
+    bookings: isManager ? bookings : bookings.filter(function (b) {
+      return b.employee_id === user.employee_id && isPlannedLeaveBooking(b);
+    }),
+    holidays: holidays,
     resource_availability: resourceAvailability,
     timesheet_weeks: visibleTsWeeks,
     timesheet_archive: visibleTsArchive,
@@ -411,14 +442,15 @@ function apiStartTask(user, payload) {
   if (task.assigned_to_id !== user.employee_id && Number(user.role_level) < MANAGER_MIN_LEVEL) {
     throw new Error('Only the assigned employee can start this task.');
   }
-  if (task.status !== 'Pending') {
-    throw new Error('Only Pending tasks can be started.');
+  if (task.status !== 'Pending' && task.status !== 'Waiting on Client') {
+    throw new Error('Only Pending or Waiting on Client tasks can be started.');
   }
+  var fromStatus = task.status;
   updateSheetRow(SHEETS.TASKS, task._rowIndex, {
     status: 'In Process',
     updated_at: formatISOTimestamp()
   });
-  logTaskAudit(task.task_id, 'Start Work', 'Pending', 'In Process', user, '');
+  logTaskAudit(task.task_id, fromStatus === 'Waiting on Client' ? 'Resumed Work' : 'Start Work', fromStatus, 'In Process', user, '');
   return { ok: true, status: 'In Process' };
 }
 
@@ -982,6 +1014,51 @@ function apiToggleEmployeeStatus(user, payload) {
   return { ok: true, employee_id: emp.employee_id, status: nextStatus };
 }
 
+function apiUpdateEmployeeRole(user, payload) {
+  var myLevel = Number(user.role_level);
+  if (myLevel < 6) {
+    throw new Error('PERMISSION_DENIED: Only Associate Partner and Partner can change roles.');
+  }
+  var emp = findEmployeeById(payload.employee_id);
+  if (!emp) throw new Error('Employee not found.');
+
+  var newRole = String(payload.role || '').trim();
+  var newLevel = ROLE_LEVELS[newRole];
+  if (!newLevel) throw new Error('Choose a valid hierarchy role.');
+
+  var isSelf = emp.employee_id === user.employee_id;
+  var currentLevel = Number(emp.role_level) || ROLE_LEVELS[emp.role] || 1;
+  if (!isSelf && currentLevel > myLevel) {
+    throw new Error('You cannot change the role of someone senior to you.');
+  }
+  if (newLevel > myLevel) {
+    throw new Error('You cannot give a role higher than your own (' + user.role + ').');
+  }
+
+  // Keep at least one active Associate Partner / Partner, so roles can still be managed in the app.
+  if (emp.status === 'Active' && currentLevel >= 6 && newLevel < 6) {
+    var otherAdmins = readSheetObjects(SHEETS.EMPLOYEES).filter(function (e) {
+      var lvl = Number(e.role_level) || ROLE_LEVELS[e.role] || 1;
+      return e.employee_id !== emp.employee_id && e.status === 'Active' && lvl >= 6;
+    });
+    if (otherAdmins.length === 0) {
+      throw new Error('At least one active Associate Partner or Partner must remain, so roles can still be managed.');
+    }
+  }
+
+  var updates = { role: newRole, role_level: newLevel };
+  if (payload.reporting_to !== undefined) updates.reporting_to = String(payload.reporting_to || '').trim();
+  if (String(payload.location || '').trim()) updates.location = String(payload.location).trim();
+  if (newRole === 'Partner') {
+    updates.availability_status = 'Always Available';
+  } else if (emp.availability_status === 'Always Available') {
+    updates.availability_status = 'Available';
+  }
+
+  updateSheetRow(SHEETS.EMPLOYEES, emp._rowIndex, updates);
+  return sanitizeEmployee(Object.assign({}, emp, updates));
+}
+
 function apiResetEmployeePin(user, payload) {
   requireManagerOrAbove(user);
   var emp = findEmployeeById(payload.employee_id);
@@ -995,4 +1072,352 @@ function apiResetEmployeePin(user, payload) {
     must_change_pin: 'Yes'
   });
   return { ok: true };
+}
+
+/* ==========================================================================
+   ADDED DEC 2026: TASK HANDOFF, WAITING ON CLIENT, ABSENCE, PLANNED LEAVE,
+   FIRM HOLIDAYS & TIMESHEET ROW DELETION
+   (Self-contained: the Holiday_Calendar sheet is created on first use, so
+   setupWorkbook() does not need to be re-run.)
+   ========================================================================== */
+
+var PLANNED_LEAVE_PREFIX = 'PLANNED_LEAVE:';
+var HOLIDAY_SHEET_NAME = 'Holiday_Calendar';
+var HOLIDAY_HEADERS = ['holiday_id', 'date', 'name', 'location', 'created_by', 'created_at'];
+
+function employeeLevel(emp) {
+  return Number(emp && emp.role_level) || (emp ? ROLE_LEVELS[emp.role] : 0) || 1;
+}
+
+function isValidISODate(str) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(str || ''));
+}
+
+/* ---------- Planned leave helpers (stored in Resource_Booking) ---------- */
+
+function isPlannedLeaveBooking(b) {
+  return String((b && b.client_name) || '').indexOf(PLANNED_LEAVE_PREFIX) === 0;
+}
+
+function plannedLeaveType(b) {
+  return String(b.client_name || '').replace(PLANNED_LEAVE_PREFIX, '') || 'On Leave';
+}
+
+function findActivePlannedLeave(bookings, employeeId, dayIso) {
+  return bookings.find(function (b) {
+    return b.employee_id === employeeId && isPlannedLeaveBooking(b) && b.status === 'Active' &&
+      b.start_date <= dayIso && b.end_date >= dayIso;
+  }) || null;
+}
+
+/* ---------- Holiday calendar helpers ---------- */
+
+function ensureHolidaySheet() {
+  if (!SHEET_HEADERS[HOLIDAY_SHEET_NAME]) SHEET_HEADERS[HOLIDAY_SHEET_NAME] = HOLIDAY_HEADERS;
+  if (!SHEETS.HOLIDAYS) SHEETS.HOLIDAYS = HOLIDAY_SHEET_NAME;
+  var ss = getSpreadsheet();
+  var sheet = ss.getSheetByName(HOLIDAY_SHEET_NAME);
+  if (!sheet) sheet = ss.insertSheet(HOLIDAY_SHEET_NAME);
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, HOLIDAY_HEADERS.length).setValues([HOLIDAY_HEADERS]);
+    sheet.getRange(1, 1, 1, HOLIDAY_HEADERS.length)
+      .setFontWeight('bold')
+      .setBackground('#0F172A')
+      .setFontColor('#FFFFFF');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function readHolidays() {
+  ensureHolidaySheet();
+  return readSheetObjects(HOLIDAY_SHEET_NAME).sort(function (a, b) {
+    return String(a.date).localeCompare(String(b.date));
+  });
+}
+
+function holidayAppliesTo(holiday, emp) {
+  var loc = String(holiday.location || '').trim().toLowerCase();
+  if (!loc || loc.indexOf('all') === 0) return true;
+  return !!emp && loc === String(emp.location || '').trim().toLowerCase();
+}
+
+// Sundays, 2nd & 4th Saturdays and firm holidays never count as Absent
+function isNonWorkingDayFor(emp, dayIso, holidays) {
+  var d = new Date(dayIso + 'T00:00:00Z');
+  var dow = d.getUTCDay();
+  if (dow === 0) return true;
+  if (dow === 6) {
+    var nth = Math.ceil(d.getUTCDate() / 7);
+    if (nth === 2 || nth === 4) return true;
+  }
+  return (holidays || []).some(function (h) {
+    return h.date === dayIso && holidayAppliesTo(h, emp);
+  });
+}
+
+// Deletes one row found by its ID column, under a script lock so rows cannot shift mid-delete
+function deleteRowByKey(sheetName, keyName, keyValue) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var rows = readSheetObjects(sheetName);
+    var row = rows.find(function (r) { return r[keyName] === keyValue; });
+    if (!row) return null;
+    getSheetOrThrow(sheetName).deleteRow(row._rowIndex);
+    return row;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ---------- Tasks: 1-click reassignment & Waiting on Client ---------- */
+
+function apiReassignTask(user, payload) {
+  requireManagerOrAbove(user);
+  var task = findTaskRow(payload.task_id);
+  var newEmp = findEmployeeById(payload.new_assigned_to_id);
+  if (!newEmp || newEmp.status !== 'Active') {
+    throw new Error('The new assignee must be an active employee.');
+  }
+  var newLevel = employeeLevel(newEmp);
+  if (newLevel >= MANAGER_MIN_LEVEL) {
+    throw new Error('Tasks can only be assigned to active roles below Manager (Senior Associate, Associate, Executive).');
+  }
+  if (newLevel >= Number(user.role_level)) {
+    throw new Error('You can only hand work to someone junior to you.');
+  }
+  if (newEmp.employee_id === task.assigned_to_id) {
+    throw new Error('This task is already assigned to ' + newEmp.full_name + '.');
+  }
+  if (newEmp.employee_id === task.reviewer_id) {
+    throw new Error('The reviewer cannot also be the assignee.');
+  }
+  var reviewer = findEmployeeById(task.reviewer_id);
+  if (reviewer && employeeLevel(reviewer) <= newLevel) {
+    throw new Error('The reviewer (' + task.reviewer_name + ') must be senior to the new assignee.');
+  }
+
+  var previousName = task.assigned_to_name;
+  updateSheetRow(SHEETS.TASKS, task._rowIndex, {
+    assigned_to_id: newEmp.employee_id,
+    assigned_to_name: newEmp.full_name,
+    assigned_to_email: newEmp.email,
+    updated_at: formatISOTimestamp()
+  });
+
+  // Move the open linked To-Do to the new assignee
+  readSheetObjects(SHEETS.TODOS).forEach(function (td) {
+    if (td.linked_task_id === task.task_id && td.status !== 'Done') {
+      updateSheetRow(SHEETS.TODOS, td._rowIndex, {
+        employee_id: newEmp.employee_id,
+        employee_name: newEmp.full_name
+      });
+    }
+  });
+
+  logTaskAudit(task.task_id, 'Reassigned', task.status, task.status, user,
+    'From ' + previousName + ' to ' + newEmp.full_name);
+
+  task.assigned_to_id = newEmp.employee_id;
+  task.assigned_to_name = newEmp.full_name;
+  task.assigned_to_email = newEmp.email;
+  sendTaskAssignedEmail(task);
+  return { ok: true, task_id: task.task_id, assigned_to_id: newEmp.employee_id, assigned_to_name: newEmp.full_name };
+}
+
+function apiMarkWaitingOnClient(user, payload) {
+  var task = findTaskRow(payload.task_id);
+  if (task.assigned_to_id !== user.employee_id && Number(user.role_level) < MANAGER_MIN_LEVEL) {
+    throw new Error('Only the assigned employee or a Manager+ can update this task.');
+  }
+  if (task.status !== 'Pending' && task.status !== 'In Process') {
+    throw new Error('Only Pending or In Process tasks can be marked Waiting on Client.');
+  }
+  var reason = String(payload.reason || '').trim();
+  var note = 'Waiting on client' + (reason ? ': ' + reason : '') + ' (' + formatIndianDate(formatISODate()) + ')';
+  updateSheetRow(SHEETS.TASKS, task._rowIndex, {
+    status: 'Waiting on Client',
+    remarks: task.remarks ? task.remarks + ' | ' + note : note,
+    updated_at: formatISOTimestamp()
+  });
+  logTaskAudit(task.task_id, 'Waiting on Client', task.status, 'Waiting on Client', user, reason);
+  return { ok: true, status: 'Waiting on Client' };
+}
+
+/* ---------- Attendance: manual Mark Absent ---------- */
+
+function apiMarkEmployeeAbsent(user, payload) {
+  requireManagerOrAbove(user);
+  var target = findEmployeeById(payload.employee_id);
+  if (!target || target.status !== 'Active') throw new Error('Employee must be active.');
+  if (target.employee_id === user.employee_id) throw new Error('You cannot mark yourself Absent.');
+  if (employeeLevel(target) >= Number(user.role_level)) {
+    throw new Error('You can only mark someone junior to you as Absent.');
+  }
+
+  var today = formatISODate();
+  var reason = String(payload.reason || '').trim();
+  var note = 'Marked Absent by ' + user.full_name + (reason ? ' — ' + reason : '');
+  var existing = readSheetObjects(SHEETS.ATTENDANCE).find(function (a) {
+    return a.employee_id === target.employee_id && a.date === today;
+  });
+  if (existing) {
+    if (existing.status === 'Absent') throw new Error(target.full_name + ' is already marked Absent today.');
+    updateSheetRow(SHEETS.ATTENDANCE, existing._rowIndex, {
+      status: 'Absent',
+      location_note: note + ' (had checked in at ' + existing.check_in_time + ')'
+    });
+    return { ok: true, attendance_id: existing.attendance_id, status: 'Absent' };
+  }
+
+  var record = {
+    attendance_id: generateId('ATT'),
+    employee_id: target.employee_id,
+    employee_name: target.full_name,
+    employee_role: target.role,
+    date: today,
+    check_in_time: '',
+    status: 'Absent',
+    latitude: '',
+    longitude: '',
+    location_note: note
+  };
+  appendSheetObject(SHEETS.ATTENDANCE, record);
+  return record;
+}
+
+/* ---------- Planned leave (self-scheduled, blocks the team calendar) ---------- */
+
+function apiSchedulePlannedLeave(user, payload) {
+  if (user.role === 'Partner') {
+    throw new Error('Partners always show as Available, so leave cannot be scheduled for a Partner.');
+  }
+  var leaveType = String(payload.leave_type || 'On Leave');
+  if (['On Leave', 'Exam Leave'].indexOf(leaveType) === -1) {
+    throw new Error('Leave type must be On Leave or Exam Leave.');
+  }
+  var start = String(payload.start_date || '').slice(0, 10);
+  var end = String(payload.end_date || '').slice(0, 10);
+  if (!isValidISODate(start) || !isValidISODate(end) || end < start) {
+    throw new Error('Choose a valid start and end date (the end date cannot be before the start date).');
+  }
+  var reason = String(payload.reason || '').trim();
+  if (!reason) throw new Error('Please give a reason for the leave.');
+
+  var today = formatISODate();
+  if (start < today) throw new Error('Leave cannot start in the past.');
+  var isManager = Number(user.role_level) >= MANAGER_MIN_LEVEL;
+  if (start === today && !isManager) {
+    var currentHour = parseInt(Utilities.formatDate(new Date(), APP_CONFIG.TIMEZONE, 'H'), 10);
+    var lockHour = Number(getSetting('self_status_lock_hour', String(APP_CONFIG.SELF_STATUS_LOCK_HOUR)));
+    if (currentHour >= lockHour) {
+      throw new Error('Leave starting today must be scheduled before ' + lockHour + ':00 AM IST. Please ask your Manager.');
+    }
+  }
+
+  var overlap = readSheetObjects(SHEETS.BOOKINGS).find(function (b) {
+    return b.employee_id === user.employee_id && isPlannedLeaveBooking(b) && b.status === 'Active' &&
+      b.start_date <= end && b.end_date >= start;
+  });
+  if (overlap) {
+    throw new Error('You already have leave from ' + formatIndianDate(overlap.start_date) + ' to ' +
+      formatIndianDate(overlap.end_date) + ' that overlaps these dates.');
+  }
+
+  var booking = {
+    booking_id: generateId('LVE'),
+    employee_id: user.employee_id,
+    employee_name: user.full_name,
+    booked_by_id: user.employee_id,
+    booked_by_name: user.full_name,
+    client_name: PLANNED_LEAVE_PREFIX + leaveType,
+    start_date: start,
+    end_date: end,
+    reason: reason,
+    status: 'Active',
+    created_at: formatISOTimestamp()
+  };
+  appendSheetObject(SHEETS.BOOKINGS, booking);
+  return booking;
+}
+
+function apiCancelPlannedLeave(user, payload) {
+  var b = readSheetObjects(SHEETS.BOOKINGS).find(function (x) { return x.booking_id === payload.booking_id; });
+  if (!b || !isPlannedLeaveBooking(b)) throw new Error('Planned leave not found.');
+  if (b.employee_id !== user.employee_id && Number(user.role_level) < MANAGER_MIN_LEVEL) {
+    throw new Error('Only the employee or a Manager+ can cancel this leave.');
+  }
+  if (b.status !== 'Active') throw new Error('This leave is already ' + String(b.status).toLowerCase() + '.');
+
+  var today = formatISODate();
+  if (b.start_date < today) {
+    // Leave already under way: keep the days taken, end it yesterday
+    var yesterday = formatISODate(new Date(new Date().getTime() - 24 * 60 * 60 * 1000));
+    updateSheetRow(SHEETS.BOOKINGS, b._rowIndex, { end_date: yesterday, status: 'Completed' });
+    return { ok: true, status: 'Completed', end_date: yesterday };
+  }
+  updateSheetRow(SHEETS.BOOKINGS, b._rowIndex, { status: 'Cancelled' });
+  return { ok: true, status: 'Cancelled' };
+}
+
+/* ---------- Firm holiday calendar (Manager+) ---------- */
+
+function apiCreateHoliday(user, payload) {
+  requireManagerOrAbove(user);
+  ensureHolidaySheet();
+  var date = String(payload.date || '').slice(0, 10);
+  var name = String(payload.name || '').trim();
+  var location = String(payload.location || '').trim() || 'All Offices';
+  if (!isValidISODate(date)) throw new Error('Choose a valid holiday date.');
+  if (!name) throw new Error('Holiday name is required.');
+
+  var clash = readHolidays().find(function (h) {
+    return h.date === date && String(h.location || 'All Offices').toLowerCase() === location.toLowerCase();
+  });
+  if (clash) {
+    throw new Error(formatIndianDate(date) + ' is already listed as ' + clash.name + ' for ' + location + '.');
+  }
+
+  var holiday = {
+    holiday_id: generateId('HOL'),
+    date: date,
+    name: name,
+    location: location,
+    created_by: user.full_name,
+    created_at: formatISOTimestamp()
+  };
+  appendSheetObject(HOLIDAY_SHEET_NAME, holiday);
+  return holiday;
+}
+
+function apiDeleteHoliday(user, payload) {
+  requireManagerOrAbove(user);
+  ensureHolidaySheet();
+  var removed = deleteRowByKey(HOLIDAY_SHEET_NAME, 'holiday_id', payload.holiday_id);
+  if (!removed) throw new Error('Holiday not found (it may already have been removed).');
+  return { ok: true };
+}
+
+/* ---------- Timesheet: delete a split row ---------- */
+
+function apiDeleteTimesheetRow(user, payload) {
+  var details = readSheetObjects(SHEETS.TIMESHEET_DETAIL);
+  var row = details.find(function (d) { return d.detail_id === payload.detail_id; });
+  if (!row) throw new Error('Timesheet row not found.');
+  if (row.employee_id !== user.employee_id) throw new Error('You can only delete your own timesheet rows.');
+
+  var wk = readSheetObjects(SHEETS.TIMESHEET_WEEK).find(function (w) { return w.week_id === row.week_id; });
+  if (!wk || wk.status === 'Submitted') throw new Error('This timesheet week is already submitted and locked.');
+
+  var sameDay = details.filter(function (d) {
+    return d.week_id === row.week_id && d.work_date === row.work_date;
+  });
+  if (sameDay.length <= 1) {
+    throw new Error('Each day needs at least one row. Set its hours to 0 instead.');
+  }
+
+  deleteRowByKey(SHEETS.TIMESHEET_DETAIL, 'detail_id', row.detail_id);
+  var total = recalculateWeekTotalHours(row.week_id);
+  return { ok: true, total_hours: total };
 }
