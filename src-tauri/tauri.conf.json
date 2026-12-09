@@ -4,7 +4,7 @@
   "version": "2.1.0",
   "identifier": "in.tcaindia.compliancetracker",
   "build": {
-    "frontendDist": "[https://skamal1808.github.io/resource-management/](https://skamal1808.github.io/resource-management/)"
+        "frontendDist": "https://skamal1808.github.io/resource-management/"
   },
   "app": {
     "windows": [
