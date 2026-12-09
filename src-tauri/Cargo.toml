@@ -1,6 +1,6 @@
 [package]
 name = "team-compliance-tracker"
-version = "2.0.0"
+version = "2.1.1"
 description = "Native Windows & macOS Team Resource and Compliance Tracker"
 authors = ["VMG & Associates"]
 edition = "2021"
