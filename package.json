@@ -1,6 +1,6 @@
 {
   "name": "team-compliance-tracker",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Native Windows & macOS desktop app (Tauri v2) + mobile PWA for CA Firm Resource & Compliance Tracking (100% Google Sheets & Drive)",
   "scripts": {
